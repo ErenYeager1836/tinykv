@@ -55,8 +55,17 @@ public:
     // Start single-threaded non-blocking epoll event loop
     int run();
 
-    // Request graceful shutdown (signal-safe)
+    // Full shutdown: closes all client connections, the epoll fd, and the
+    // listening socket. NOT signal-safe (allocates/frees memory, calls
+    // std::printf) -- only call this from normal thread context (e.g. the
+    // destructor, or after run() has returned).
     void stop();
+
+    // Request shutdown from a signal handler. Only touches a lock-free
+    // atomic flag, so it is safe to call from SIGINT/SIGTERM handlers.
+    // Server::run() observes the flag and performs the actual cleanup
+    // itself from normal thread context once its event loop unwinds.
+    void request_shutdown() noexcept;
 
     // Query active state
     int listen_fd() const { return listen_fd_; }
