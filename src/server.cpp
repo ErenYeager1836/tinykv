@@ -431,6 +431,14 @@ void Server::cleanup_all_connections() {
     active_clients_ = 0;
 }
 
+void Server::request_shutdown() noexcept {
+    // Async-signal-safe: a relaxed store to a lock-free atomic is the only
+    // operation permitted here. Everything else (closing fds, destroying
+    // Connection objects, std::printf) must happen from normal thread
+    // context -- see Server::stop() and the comment on its declaration.
+    running_.store(false, std::memory_order_relaxed);
+}
+
 void Server::stop() {
     running_ = false;
 

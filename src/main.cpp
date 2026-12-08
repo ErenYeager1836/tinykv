@@ -1,5 +1,6 @@
 #include "server.h"
 
+#include <atomic>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -11,11 +12,26 @@ namespace {
 
 tinykv::Server* g_server_ptr = nullptr;
 
+// Set (relaxed store, async-signal-safe) by signal_handler so main() can log
+// which signal triggered shutdown from normal thread context, where
+// std::printf/strsignal are safe to call.
+std::atomic<int> g_shutdown_signal{0};
+
 void signal_handler(int signum) {
+    // Only async-signal-safe operations are permitted in here. The previous
+    // version called Server::stop() directly from this handler, which closes
+    // sockets, destroys Connection objects (allocates/frees memory via
+    // unique_ptr::reset()), and calls std::printf -- none of which are
+    // async-signal-safe. Worse, since tinykv is single-threaded, if the
+    // signal arrived while the main thread was mid-handle_read()/
+    // handle_write() holding a live Connection& into conns_, that cleanup
+    // would free the very object the main thread was about to resume using,
+    // a same-thread use-after-free once the handler returns. Instead, just
+    // flip atomics; Server::run()'s loop observes running_ and performs the
+    // real cleanup itself once its event loop unwinds normally.
+    g_shutdown_signal.store(signum, std::memory_order_relaxed);
     if (g_server_ptr) {
-        std::printf("\n[INFO] Caught signal %d (%s), initiating clean shutdown...\n",
-                    signum, ::strsignal(signum));
-        g_server_ptr->stop();
+        g_server_ptr->request_shutdown();
     }
 }
 
@@ -84,6 +100,11 @@ int main(int argc, char* argv[]) {
     std::printf("[INFO] tinykv M3 RESP2 server ready.\n");
     int rc = server.run();
     g_server_ptr = nullptr;
+
+    int sig = g_shutdown_signal.load(std::memory_order_relaxed);
+    if (sig != 0) {
+        std::printf("[INFO] Caught signal %d (%s), shut down cleanly.\n", sig, ::strsignal(sig));
+    }
 
     return rc;
 }
