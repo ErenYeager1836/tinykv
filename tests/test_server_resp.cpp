@@ -308,6 +308,84 @@ int main(int argc, char* argv[]) {
     std::printf("  [PASS] Pipelining (50 SETs + 50 GETs in contiguous packet bursts)\n");
 
     //=========================================================================
+    // 7b. A pipeline far larger than the 1 MB input limit
+    //
+    // The limit bounds one *unparsed* command, not the bytes a client can
+    // pipeline. 0.1 drained the socket before parsing anything and dropped
+    // any client that sent more than 1 MB faster than one event-loop turn,
+    // even though every command in it was complete and valid.
+    //=========================================================================
+    {
+        constexpr int kBig = 20000;
+        const std::string value(100, 'v');
+        std::string big_req;
+        for (int i = 0; i < kBig; ++i) {
+            std::string k = "bulk_" + std::to_string(i);
+            big_req += "*3\r\n$3\r\nSET\r\n$" + std::to_string(k.size()) + "\r\n" + k + "\r\n$" +
+                       std::to_string(value.size()) + "\r\n" + value + "\r\n";
+        }
+        TEST_ASSERT(big_req.size() > 2 * 1024 * 1024);
+        // Write from a second thread so neither side blocks on a full socket.
+        std::thread writer([&] {
+            size_t sent = 0;
+            while (sent < big_req.size()) {
+                ssize_t n = ::write(client_fd, big_req.data() + sent, big_req.size() - sent);
+                TEST_ASSERT(n > 0);
+                sent += static_cast<size_t>(n);
+            }
+        });
+        std::string replies;
+        replies.resize(static_cast<size_t>(kBig) * 5);
+        size_t got = 0;
+        while (got < replies.size()) {
+            ssize_t n = ::read(client_fd, replies.data() + got, replies.size() - got);
+            TEST_ASSERT(n > 0); // 0.1 closed the connection here
+            got += static_cast<size_t>(n);
+        }
+        writer.join();
+        for (size_t i = 0; i < static_cast<size_t>(kBig); ++i) {
+            TEST_ASSERT(replies.compare(i * 5, 5, "+OK\r\n") == 0);
+        }
+        res = send_cmd(client_fd, "*2\r\n$3\r\nGET\r\n$10\r\nbulk_19999\r\n");
+        TEST_ASSERT(res == "$100\r\n" + value + "\r\n");
+        std::printf("  [PASS] %d pipelined SETs (%zu bytes) in one burst\n", kBig, big_req.size());
+    }
+
+    //=========================================================================
+    // 7c. Half-close: a client that sends its commands and then shuts down
+    // its write side (`printf ... | nc -N`) still gets every reply. 0.1
+    // closed on EPOLLRDHUP before reading the pending bytes.
+    //=========================================================================
+    {
+        auto read_to_eof = [](int fd) {
+            std::string out;
+            char b[256];
+            ssize_t n;
+            while ((n = ::read(fd, b, sizeof(b))) > 0) out.append(b, static_cast<size_t>(n));
+            return out;
+        };
+        int hc = connect_to_server(kHost, kPort);
+        TEST_ASSERT(hc >= 0);
+        const std::string_view req = "SET halfclose 1\r\nGET halfclose\r\n";
+        TEST_ASSERT(::write(hc, req.data(), req.size()) == static_cast<ssize_t>(req.size()));
+        ::shutdown(hc, SHUT_WR);
+        TEST_ASSERT(read_to_eof(hc) == "+OK\r\n$1\r\n1\r\n");
+        ::close(hc);
+        std::printf("  [PASS] Half-closed client gets all replies before the server closes\n");
+
+        // Nothing pipelined after QUIT may execute.
+        int q = connect_to_server(kHost, kPort);
+        TEST_ASSERT(q >= 0);
+        const std::string_view quit_req = "QUIT\r\nSET after_quit 1\r\n";
+        TEST_ASSERT(::write(q, quit_req.data(), quit_req.size()) == static_cast<ssize_t>(quit_req.size()));
+        TEST_ASSERT(read_to_eof(q) == "+OK\r\n");
+        ::close(q);
+        res = send_cmd(client_fd, "*2\r\n$6\r\nEXISTS\r\n$10\r\nafter_quit\r\n");
+        TEST_ASSERT(res == ":0\r\n");
+        std::printf("  [PASS] Commands pipelined after QUIT are not executed\n");
+    }
+
+    //=========================================================================
     // 8. QUIT & Graceful Disconnect
     //=========================================================================
     res = send_and_recv(client_fd, "*1\r\n$4\r\nQUIT\r\n", 5);

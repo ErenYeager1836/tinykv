@@ -62,10 +62,10 @@ Measured using [`bench/startup_bench.cpp`](bench/startup_bench.cpp) (spawning co
 `tinykv` is a learning-scale systems programming project built to explore low-level network programming, Linux `epoll` event loops, protocol parsing, and custom memory management. It speaks the standard Redis Serialization Protocol (RESP2), allowing standard tools like `redis-cli` and `redis-benchmark` to connect without modification.
 
 ### Core Goals
-- **Minimal binary footprint**: Crushes general-purpose servers on dynamic binary size (35 KB vs 3.2 MB) and cold startup latency (1.4 ms static vs. 46.5 ms Valkey).
+- **Minimal binary footprint**: 35 KB dynamic binary vs. 3.2 MB for Valkey, and 1.4 ms cold start (static) vs. 46.5 ms. Mostly a consequence of doing far less, not of cleverness.
 - **Single-threaded simplicity**: Pure event-driven epoll loop without locks, race conditions, or context-switch overhead.
 - **High throughput pipelining**: Maximizes throughput under pipelined workloads by minimizing per-command state and eliminating buffer memory moves.
-- **Memory safety & robustness**: Built with strict warnings (`-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`), verified clean under AddressSanitizer and UndefinedBehaviorSanitizer, with hard-bounded buffer limits.
+- **Memory safety & robustness**: Built with strict warnings (`-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`), tested under AddressSanitizer and UndefinedBehaviorSanitizer, and fuzzed in CI (see [Testing](#testing)).
 
 ---
 
@@ -210,6 +210,30 @@ value
 QUIT
 +OK
 ```
+
+### Testing
+
+`ctest` runs the unit tests (parser, hash table, slab allocator), end-to-end tests against a live server, and a replay of the fuzz corpus. Two libFuzzer targets run for two minutes each on every CI build, under ASan and UBSan:
+
+- **`fuzz/fuzz_resp.cpp`** checks more than "no crash": parsing is deterministic, `kOk` always makes progress, every strict prefix of a complete command is `kIncomplete` (so how TCP splits a command can never change what runs), and parsed arguments survive a re-encode/re-parse round trip.
+- **`fuzz/fuzz_hashtable.cpp`** is differential: it drives the hash table and a `std::unordered_map` model with the same stream of SET / DEL / GET-with-lazy-expiry / EXPIRE / value update / active expiry / clock jumps / clear, and fails on the first disagreement, including on what active expiry may evict.
+
+```bash
+CC=clang CXX=clang++ cmake -B build-fuzz -G Ninja -DBUILD_FUZZERS=ON -DBUILD_TESTS=OFF
+cmake --build build-fuzz
+build-fuzz/fuzz_resp -max_total_time=60 fuzz/corpus/resp
+```
+
+#### Bugs found and fixed in 0.2
+
+Writing the end-to-end tests for the event loop's edge cases found three real bugs, each now covered by a test in `tests/test_server_resp.cpp`:
+
+1. **Large pipelines were dropped.** The read loop drained the socket before parsing anything, so the 1 MB input limit applied to the whole burst. A client pipelining more than 1 MB of perfectly valid commands (a bulk import) was disconnected. Commands are now executed as each chunk arrives, and the limit applies only to the one incomplete command still in the buffer, matching what the limit is for.
+2. **Half-closed clients lost their replies.** `EPOLLRDHUP` closed the connection before reading, so `printf 'SET a 1
+' | nc -N host 6379` got nothing back. The server now reads what is left, replies, and then closes.
+3. **Commands after `QUIT` still ran.** In `QUIT
+SET k v
+` the `SET` executed. Parsing now stops at `QUIT`.
 
 ### Running Benchmarks
 ```bash

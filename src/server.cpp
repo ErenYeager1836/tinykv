@@ -185,12 +185,16 @@ int Server::run() {
                 handle_accept();
             } else {
                 // Client socket event
-                if (ev & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) {
+                if (ev & (EPOLLERR | EPOLLHUP)) {
                     close_connection(fd);
                     continue;
                 }
 
-                if (ev & EPOLLIN) {
+                // EPOLLRDHUP alone is a half-close: the client finished
+                // sending (e.g. `printf 'PING\r\n' | nc -N`). Its last
+                // commands may still be unread, so read, execute and reply
+                // before closing; handle_read sees the EOF and does that.
+                if (ev & (EPOLLIN | EPOLLRDHUP)) {
                     handle_read(fd);
                 }
 
@@ -278,23 +282,29 @@ void Server::handle_read(int fd) {
     }
     Connection& conn = *conns_[static_cast<size_t>(fd)];
 
-    uint8_t buffer[4096];
-    while (true) {
+    uint8_t buffer[16 * 1024];
+    while (!conn.close_after_write) {
         ssize_t bytes_read = ::read(fd, buffer, sizeof(buffer));
         if (bytes_read > 0) {
-            // Enforce maximum buffer limit per client to prevent OOM DOS
-            if (conn.read_buf.size() + static_cast<size_t>(bytes_read) > kMaxClientBufferSize) {
-                std::fprintf(stderr, "[WARN] Client fd=%d exceeded buffer limit (%zu bytes). Terminating.\n",
+            conn.read_buf.insert(conn.read_buf.end(), buffer, buffer + bytes_read);
+            // Execute every complete command before reading more, so the
+            // buffer only ever holds the one command still in flight.
+            process_input(conn);
+            // The limit bounds that unparsed remainder: a single command (or
+            // garbage) larger than 1 MB. A long pipeline of small commands
+            // never trips it, however fast it arrives.
+            if (conn.read_buf.size() > kMaxClientBufferSize) {
+                std::fprintf(stderr, "[WARN] Client fd=%d sent an incomplete command over %zu bytes. Terminating.\n",
                              fd, kMaxClientBufferSize);
                 close_connection(fd);
                 return;
             }
-
-            conn.read_buf.insert(conn.read_buf.end(), buffer, buffer + bytes_read);
         } else if (bytes_read == 0) {
-            // EOF: client performed clean shutdown
-            close_connection(fd);
-            return;
+            // EOF: the client will send nothing more. Deliver the replies
+            // already produced, then close (handle_write closes once the
+            // buffer is flushed, immediately if it is empty).
+            conn.close_after_write = true;
+            break;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 // Socket receive buffer drained
@@ -309,9 +319,24 @@ void Server::handle_read(int fd) {
         }
     }
 
-    // Incremental RESP2 parsing loop: processes all complete commands in read_buf
+    if (conn.close_after_write && (conn.epoll_events & (EPOLLIN | EPOLLRDHUP))) {
+        // Nothing more will be read from this client. Drop read interest so
+        // level-triggered EPOLLIN/EPOLLRDHUP cannot spin the loop while the
+        // last replies wait for EPOLLOUT.
+        conn.epoll_events &= ~static_cast<uint32_t>(EPOLLIN | EPOLLRDHUP);
+        epoll_mod(fd, conn.epoll_events);
+    }
+
+    if (!conn.write_buf.empty() || conn.close_after_write) {
+        handle_write(fd);
+    }
+}
+
+// Incremental RESP2 parsing loop: executes every complete command at the
+// front of read_buf and removes it.
+void Server::process_input(Connection& conn) {
     size_t offset = 0;
-    while (offset < conn.read_buf.size()) {
+    while (offset < conn.read_buf.size() && !conn.close_after_write) {
         size_t consumed = 0;
         Command cmd;
         ParseStatus status = parse_resp(conn.read_buf.data() + offset,
@@ -323,6 +348,7 @@ void Server::handle_read(int fd) {
             if (!cmd.args.empty()) {
                 ExecutionResult res = dispatcher_.dispatch(cmd, conn.write_buf);
                 if (res.close_connection) {
+                    // QUIT: nothing pipelined after it may run.
                     conn.close_after_write = true;
                 }
             }
@@ -333,22 +359,15 @@ void Server::handle_read(int fd) {
             // Protocol error or security violation
             write_error(conn.write_buf, "ERR Protocol error: invalid stream or length");
             conn.close_after_write = true;
-            offset = conn.read_buf.size();
             break;
         }
     }
 
-    if (offset > 0) {
-        if (offset >= conn.read_buf.size()) {
-            conn.read_buf.clear();
-        } else {
-            conn.read_buf.erase(conn.read_buf.begin(),
-                                conn.read_buf.begin() + static_cast<std::ptrdiff_t>(offset));
-        }
-    }
-
-    if (!conn.write_buf.empty()) {
-        handle_write(fd);
+    if (conn.close_after_write) {
+        conn.read_buf.clear();
+    } else if (offset > 0) {
+        conn.read_buf.erase(conn.read_buf.begin(),
+                            conn.read_buf.begin() + static_cast<std::ptrdiff_t>(offset));
     }
 }
 

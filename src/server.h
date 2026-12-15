@@ -100,6 +100,7 @@ private:
     // Event handlers
     void handle_accept();
     void handle_read(int fd);
+    void process_input(Connection& conn);
     void handle_write(int fd);
     void close_connection(int fd);
     void cleanup_all_connections();

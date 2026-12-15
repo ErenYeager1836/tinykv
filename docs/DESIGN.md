@@ -108,13 +108,14 @@ In Milestone 2, `tinykv` transitioned from sequential blocking I/O to a high-con
 
 2. **Draining Queues with Non-Blocking Loops**:
    - **Accept Loop**: `handle_accept()` calls `accept4(listen_fd, ..., SOCK_NONBLOCK | SOCK_CLOEXEC)` in a loop until `EAGAIN` / `EWOULDBLOCK`, ensuring all simultaneous incoming connection bursts are ingested without latency.
-   - **Read Loop**: `handle_read(fd)` drains all available bytes into the connection's `read_buf` until `read()` returns `EAGAIN`.
+   - **Read Loop**: `handle_read(fd)` reads 16 KB chunks until `read()` returns `EAGAIN`, and after each chunk executes every complete command in `read_buf` (`process_input`). The buffer therefore only ever holds the one command still arriving. (Before 0.2 it drained the socket first and parsed afterwards, which made the input limit below apply to whole pipelines.)
 
-3. **Fast Disconnect Detection (`EPOLLRDHUP`)**:
-   - Registered on Linux to detect when a remote peer closes their write-side of the connection (`SHUT_WR` / FIN packet) directly from the event loop, avoiding wasted read attempts.
+3. **Half-close (`EPOLLRDHUP`)**:
+   - Signals that the peer shut down its write side (`SHUT_WR` / FIN). The peer may still be waiting for replies, and its last commands may still be unread, so the server treats it like `EPOLLIN`: read to EOF, execute, reply, then close. Once nothing more will be read, `EPOLLIN | EPOLLRDHUP` interest is dropped so level-triggered notifications cannot spin while the last replies wait for `EPOLLOUT`. `EPOLLERR` / `EPOLLHUP` still close immediately.
 
 4. **Resource Bounds & DoS Resistance**:
-   - `kMaxClientBufferSize` (1 MB) limits the dynamic growth of per-connection buffers. A client that streams unbounded data without reading replies is abruptly disconnected before causing out-of-memory (OOM) kernel panics.
+   - `kMaxClientBufferSize` (1 MB) bounds the *unparsed* input of a connection, i.e. one incomplete command (or garbage that never forms one). A pipeline of any length of complete commands is executed as it arrives and never trips it.
+   - Not bounded yet: the reply buffer of a client that pipelines large `GET`s and never reads. Redis's `client-output-buffer-limit` is the model for adding that.
    - `config.max_clients` rejects new connections beyond the user's limit before allocating connection state.
 
 ---
@@ -295,6 +296,7 @@ Milestone 5 implements key lifetime management (TTL) and the remaining portfolio
 ### 6.4 Pipelining Support
 - Because the RESP parser processes buffers incrementally from `read_buf` without relying on newline packet boundaries, clients can batch dozens or hundreds of requests in a single TCP write.
 - The server processes each command sequentially and aggregates responses into `write_buf`, flushing in a single socket write.
+- Commands pipelined after `QUIT` are discarded (`close_after_write` stops the parse loop), as in Redis.
 
 ---
 
@@ -394,20 +396,24 @@ Measured using `bench/startup_bench.cpp` (spawning cold processes over loopback 
 
 ---
 
-## 9. Milestone Summary & Final Verification Audit
+## 9. Verification
 
-Milestone 8 concludes the project with a rigorous verification audit ensuring that all architectural decisions, code quality constraints, and performance claims strictly satisfy the project charter.
+### 9.1 How the claims are checked
 
-### 9.1 Compliance Audit against Core Rules
+- **Numbers**: every figure in `README.md`, `bench/results.md` and this document comes from a command in `bench/` (`run.sh`, `startup_bench`) or from `size` / `ls -la` output, with the machine and compiler recorded next to it. Losses are reported as plainly as wins (`P=1` is on par with Valkey).
+- **Tests**: `ctest` runs the unit tests, live-server end-to-end tests, and a replay of the fuzz corpus, under Release, MinSizeRel and ASan+UBSan builds in CI.
+- **Fuzzing**: `fuzz/fuzz_resp.cpp` checks parser properties (determinism, progress, every strict prefix of a complete command is incomplete, re-encode round trip); `fuzz/fuzz_hashtable.cpp` runs the hash table differentially against a `std::unordered_map` model including lazy and active expiry. CI runs each for two minutes per build.
+- **Dependencies**: libc and libstdc++ only, `-fno-exceptions -fno-rtti`.
 
-| Project Hard Rule | Requirement | Verification & Audit Evidence | Status |
-|:---|:---|:---|:---:|
-| **Rule 1: Zero Invented Numbers** | Every metric, test count, binary size, and timing must be directly measured and reproducible. | All numbers in `README.md`, `bench/results.md`, and this document are derived from raw command outputs (`valkey-benchmark`, `startup_bench`, `size`, `ls -la`). | **VERIFIED** |
-| **Rule 2: Honest Comparison** | Never claim "faster than Redis" without measured reproducible data; report losses as honestly as wins. | Documented that Valkey and tinykv are roughly on par at `P=1` (~64k–67k rps within ~5% noise), while tinykv outperforms Valkey by +61% to +132% under pipelined batching. Clarified that tinykv does far less per command. | **VERIFIED** |
-| **Rule 3: Milestone Workflows** | Small local commits; stop after each milestone; no pushing to remote repositories. | Work executed in clean local commits (M1 through M8) on branch `main` with zero remote pushes. | **VERIFIED** |
-| **Rule 4: Zero Dependencies** | Libc/libstdc++ only; no external dependencies; `-fno-exceptions -fno-rtti`. | Server binary depends solely on libc/libstdc++; no Boost, folly, or third-party crates; compiled with `-fno-exceptions -fno-rtti`. | **VERIFIED** |
-| **Rule 5: Attribution & Credits** | Credit Redis, antirez, tutorials, and baseline projects. | README explicitly cites Salvatore Sanfilippo, the Valkey community, Austin Appleby (MurmurHash3), and James Smith. | **VERIFIED** |
-| **Rule 6: Test Verification** | Never claim a test passes without executing it. | All 5 test binaries (`test_echo`, `test_epoll`, `test_resp`, `test_server_resp`, `test_hashtable`) executed and verified under Release, MinSizeRel, and ASAN/UBSAN builds. | **VERIFIED** |
+### 9.1.1 Bugs found by the 0.2 edge-case tests
+
+| Bug | Symptom | Fix |
+|:---|:---|:---|
+| Input limit applied to whole bursts | Clients pipelining > 1 MB of valid commands were disconnected | Execute per read chunk; limit only the unparsed remainder |
+| `EPOLLRDHUP` closed before reading | `printf ... \| nc -N` clients got no replies | Read to EOF, reply, then close |
+| Parsing continued after `QUIT` | `QUIT\r\nSET k v` executed the `SET` | Stop the parse loop at `QUIT` |
+
+The differential hash-table fuzzer (1.5M+ executions locally) and the parser fuzzer found no further defects; the one divergence the hash-table fuzzer reported was a mistake in the model (an `EXPIRE` to a time already past deletes the key at once), now encoded in the model.
 
 ### 9.2 Architecture Comparison Matrix
 
