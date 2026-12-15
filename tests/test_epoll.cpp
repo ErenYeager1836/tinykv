@@ -85,7 +85,9 @@ void test_concurrent_clients(const char* host, uint16_t port, int num_clients) {
 
         char recv_buf[128]{};
         size_t total_read = 0;
-        while (total_read < expected_len) {
+        // The second bound is implied by the first (expected_len < 128), but
+        // GCC's _FORTIFY_SOURCE cannot see that and rejects the read size.
+        while (total_read < expected_len && total_read < sizeof(recv_buf) - 1) {
             ssize_t n = ::read(client_fds[static_cast<size_t>(i)],
                                recv_buf + total_read,
                                sizeof(recv_buf) - 1 - total_read);

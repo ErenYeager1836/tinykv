@@ -62,3 +62,38 @@ jobs:
 
       - name: Execute test suite under ASAN and UBSAN
         run: ctest --test-dir build-asan --output-on-failure
+
+  fuzz:
+    name: Fuzz (libFuzzer, 2 x 120 s)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang
+
+      - name: Build fuzz targets
+        run: |
+          CC=clang CXX=clang++ cmake -B build-fuzz -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_FUZZERS=ON -DBUILD_TESTS=OFF -DBUILD_BENCHMARKS=OFF
+          cmake --build build-fuzz
+
+      - name: Fuzz RESP parser
+        run: |
+          mkdir -p corpus-resp && cp fuzz/corpus/resp/* corpus-resp/
+          build-fuzz/fuzz_resp -max_total_time=120 -max_len=4096 corpus-resp
+
+      - name: Fuzz hash table against a std::unordered_map model
+        run: |
+          mkdir -p corpus-ht && cp fuzz/corpus/hashtable/* corpus-ht/
+          build-fuzz/fuzz_hashtable -max_total_time=120 -max_len=2048 corpus-ht
+
+      - name: Upload crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashes
+          path: crash-*
